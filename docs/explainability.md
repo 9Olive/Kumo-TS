@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | [`m5_forecasting.ipynb`](../Kumo-Forecast/examples/m5_forecasting.ipynb) | How accurate was a forecast of daily unit sales for one Walmart item in one store, and which earlier dates mattered for a forecast day you pick? | Kernel `kumo-forecast-cpu`. An M5 run that you save. | Section 1, "Sales history". The explanation starts in section 5, "Which earlier dates mattered for a forecast day?" |
 | [`m5_feature_attribution.ipynb`](../Kumo-Forecast/examples/m5_feature_attribution.ipynb) | Which inputs (sales, price, SNAP benefit days and calendar events) influenced the same forecast, and how did that change from the first forecast day to the last? | Kernel `kumo-forecast-cpu`. The same M5 run. | Section 1, "What the model saw and what it forecast". Section 2 checks that the explanation belongs to that forecast. |
-| [`mtsbench_anomaly_detection.ipynb`](../Kumo-Anomaly/examples/mtsbench_anomaly_detection.ipynb) | What drove this alert, and how does it compare with a false alert? | Kernel `kumo-anomaly-cpu`. An mTSBench run that you save. | Section 1, "Find and check your saved run". Section 4, "The two alerts side by side", compares the two alerts. |
+| [`mtsbench_anomaly_detection.ipynb`](../Kumo-Anomaly/examples/mtsbench_anomaly_detection.ipynb) | Why did the SDK flag a row, which channels account for its error, and how do they compare with a false alert? | Kernel `kumo-anomaly-cpu`. An mTSBench run that you save. | Section 1, "Find and check your saved run". Section 6, "The two alerts side by side", compares the two alerts, and section 11 lets you pick any row. |
 
 **You need a saved run first.**
 The repository ships no run, no notebook outputs and no script that makes a run.
@@ -30,17 +30,23 @@ Run folders hold data-derived files, so they stay out of version control: the `a
 | Both M5 notebooks | `Kumo-Forecast/examples/artifacts_m5_forecasting/<run>/` | `M5_RUN_DIR` (the run folder itself) | The M5 competition data on Kaggle | The pretrained Kumo-Forecast checkpoint (see [Model Weights](../Kumo-Forecast/README.md#model-weights)) |
 | `mtsbench_anomaly_detection.ipynb` | `Kumo-Anomaly/examples/artifacts_mtsbench/runs/<run>/` | `KUMO_MTSBENCH_ROOT` (the folder that holds `runs/`) and `KUMO_MTSBENCH_RUN` (the run folder's name) | The series `MSL_T-13` of the [mTSBench dataset](https://huggingface.co/datasets/PLAN-Lab/mTSBench) on Hugging Face | [`nvidia/Kumo-Anomaly`](https://huggingface.co/nvidia/Kumo-Anomaly) (see [Pretrained Weights](../Kumo-Anomaly/README.md#pretrained-weights)) |
 
-The two M5 notebooks read the run folder that "Input files: the run folder" in `m5_forecasting.ipynb` describes: the daily series, the model input for each forecast origin, every daily forecast, the method choice, the SDK's explanation folders, and a `manifest.json` with the SHA-256 of every other file, which both notebooks check.
+The two M5 notebooks read the run folder that "Input files: the run folder" in `m5_forecasting.ipynb` describes: the daily series, the model input for each forecast origin, every daily forecast, the method choice, the SDK's explanation folders, and a `manifest.json` with the SHA-256 of every other file.
+Both notebooks stop if a file they read is missing from `manifest.json` or differs from its SHA-256 there.
+A hash only shows that a file is unchanged, so both notebooks also check, with the shared helpers in [`Kumo-Forecast/examples/m5_run.py`](../Kumo-Forecast/examples/m5_run.py), that the files agree with each other, and they stop with an error that names the file and the method, split, date or key at fault.
 If `artifacts_m5_forecasting/` holds several run folders, they read the newest, by the `started_utc` in each `manifest.json`.
 
 The anomaly notebook reads three CSV files from `results/` in its run folder, and an optional `manifest.json`:
 
 - `kumo_sdk_test.csv`: the frame that `perform_anomaly_analysis_with_diffusion` returns for the test split with `ADDiffusionConfig(explain=True)` and the SCS threshold, with the split's `timestamp` first and its `is_anomaly` labels last.
+  `Anomaly` may be bool or 0/1, since SDK versions differ.
+  Runs saved before the SDK returned `ExplanationCoverage` and `ExplanationMethod` stay readable: the notebook then shows the SDK's fresh values for those two columns.
 - `test_model_input_scaled.csv` and `test_reconstruction.csv`: the `target` and `recon` arrays of `inference_ad_tesseract2_mp` on the same input, with `timestamp` first.
 - `manifest.json`: the SHA-256 of each file under `artifacts_sha256`, which the notebook checks, and the `dataset` and `model` sources, which it prints.
+  If it records `kumo_anomaly.sdk_config`, the notebook also checks `explain` and `explanation_top_k` against the saved lists.
 
 The notebook's "Before you run it" section gives every column and step.
-If a file is missing, the notebook's first check stops with a message that names it.
+`Kumo-Anomaly/examples/mtsbench_run.py` loads the three files, checks them against the manifest and against each other (timestamps, channel order, finite values) and aligns them.
+If a file or column is missing or the files disagree, the notebook's first check stops with a message that names the file, column or row.
 
 ## Four kinds of explanation
 
@@ -50,8 +56,8 @@ The notebooks show four kinds of explanation, and each answers its own question.
 | --- | --- | --- | --- | --- |
 | Direct attribution | A Kumo direct forecast | Which earlier days, and which inputs, moved each forecast day? | `ForecastingConfig(interpretability=True)` | `m5_forecasting.ipynb` section 5, and `m5_feature_attribution.ipynb` sections 3 to 6 |
 | DARR retrieval | A Kumo DARR forecast | How far did the retrieved history pull the forecast away from Kumo direct? | Nothing: the SDK returns no explanation for DARR | `m5_forecasting.ipynb` section 4 |
-| Anomaly contributions | One flagged row of a Kumo-Anomaly run | Which channels make up the score that crossed the threshold? | `ADDiffusionConfig(explain=True)` | `mtsbench_anomaly_detection.ipynb` sections 2, 4 and 5 |
-| Historical attribution (optional) | The reconstruction at one event | How does the reconstruction change when earlier observations are replaced with verified normal history? | `historical_attribution=HistoricalAttributionRequest(...)` | Not demonstrated |
+| Anomaly contributions | One flagged row of a Kumo-Anomaly run | Which channels make up the score of a row that SCS flagged? | `ADDiffusionConfig(explain=True)` | `mtsbench_anomaly_detection.ipynb` sections 2, 3, 5 and 6 |
+| Historical attribution (optional) | The reconstruction at one event | How does the reconstruction change when earlier observations are replaced with verified normal history? | `historical_attribution=HistoricalAttributionRequest(...)` | Not run; prerequisites in `mtsbench_anomaly_detection.ipynb` section 8 |
 
 None of them is causal.
 Each describes how one model responded to its input, not what caused the sales or the fault.
@@ -65,7 +71,10 @@ The notebooks use three parts of the bundle:
 - **Lag by horizon.** A weight for each input day on each forecast day.
   `m5_forecasting.ipynb` section 5 ties each row to its calendar date, and section 8 lets you pick the forecast day.
 - **Channel by horizon.** Credit for each input on each forecast day, in two views.
-  The output-aware view (`channel_output_aware=True`) is in units of the forecast, and the latent view (the default) is a share of the model's internal movement.
+  The output-aware view (`channel_output_aware=True`) estimates how much each day's sales forecast would change if one feature's history were flat.
+  The SDK reports it in the model's scaled units of sales; the notebook converts it to units of sales per day only when the run records the conversion the SDK used, `target_transform` in `inputs/configs.json`, and that record rebuilds the explained forecast to within 0.001 units.
+  A run without `target_transform`, such as one made before that field existed, is shown in model units, which rank the features but are never compared with amounts in units of sales.
+  The latent view (the default) is a share of the model's internal movement.
   `m5_feature_attribution.ipynb` sections 4 and 5 show each view, section 6 compares the first forecast day with the last, and section 10 lets you compare any two.
 - **Integrated gradients** (`integrated_gradients=True`).
   `m5_feature_attribution.ipynb` section 5 shows them, but they explain the model's internal summary, not the forecast.
@@ -73,6 +82,7 @@ The notebooks use three parts of the bundle:
 Read these weights as rough rankings.
 The latent shares can saturate, because the SDK applies a softmax, at temperature 1 by default, to sums that grow along the input window.
 Inputs that move together share credit arbitrarily.
+The output-aware effects scale by `scale` alone, because the `mean` in the SDK's conversion (`sales = scaled * scale + mean`) cancels in a change; the notebook never infers the scale by fitting a line to the forecast, since a flat forecast gives no slope.
 
 ### DARR retrieval
 
@@ -80,22 +90,34 @@ Kumo DARR blends two forecasts: `DARR = alpha * direct + (1 - alpha) * retrieved
 The retrieved part is a weighted average of what followed the past windows most similar to the current one, drawn from the memory you pass as `context_df`.
 The SDK returns only the blended forecast, with no list of the windows it retrieved and no weights.
 Its explanation does not cover DARR either: with `interpretability=True` the SDK explains Kumo direct even when it is given DARR's memory, as `m5_feature_attribution.ipynb` section 2 shows.
+Both M5 notebooks check that this run's `forecast.csv`, and its `explanation.json` when present, match the Kumo direct forecast to within 0.001 units.
 So `m5_forecasting.ipynb` section 4 explains DARR by arithmetic instead: it recovers the retrieved average from the two saved forecasts and compares it with the windows in the memory.
 With the SDK default `alpha=0.01`, the DARR forecast is 99% retrieval.
 
 ### Anomaly contributions
 
 With `ADDiffusionConfig(explain=True)`, Kumo-Anomaly adds `TopContributors`, `ContributionShares`, `ExplanationCoverage` and `ExplanationMethod` to its results, from the reconstruction it already made, with no extra inference.
-A row's score is the mean absolute error (MAE) between the scaled input and the model's reconstruction of it, and each channel's share is its part of that error.
-`mtsbench_anomaly_detection.ipynb` compares a detected alert, the first alert inside the labeled anomaly, with a false alert from the same run, the last one before the anomaly.
-For each one it shows the observed and reconstructed signals, the score, the threshold and the top channels.
-Section 5 measures three things that shape the answer on your run:
+`mtsbench_anomaly_detection.ipynb` section 2 shows an example call and what each column holds.
 
-- **Reconstruction.** If the model reconstructs the channels close to zero, a channel's share mostly reflects its own scaled value (section 5.1).
-- **Labeled events.** One labeled anomaly makes the notebook a case study, not a measure of detection skill (section 5.2).
-- **Batch scoring.** The SDK scores the test rows as one batch, so the scaling, the padded final window and the threshold all depend on the whole batch (section 5.3).
+- **Score.** A row's score is the mean absolute error (MAE) between the scaled input and the model's reconstruction of it, over the valid channels.
+- **Share.** A channel's share is its absolute error divided by the sum of the absolute errors of all valid channels in the row, not only of the listed ones. The SDK lists the `explanation_top_k` largest, rounded to 6 decimals, and `ExplanationCoverage` is their sum before rounding. Section 5 works one share out by hand and shows the gap between the last listed channel and the next.
+- **Flagged rows only.** An unflagged row gets empty lists, a coverage of 0 and no method.
+- **Padding.** When inference reports `valid_feature_mask`, padded model dimensions are left out of the MAE, the threshold and the shares. Passing full-width arrays with `feature_indices` instead ranks only the named channels but keeps every dimension in the row total, so the shares are smaller (section 5).
+- **Threshold.** SCS flags a row when its score is above its segment's running upper bound or below its running lower bound, and also above the floor, a high percentile of the batch's scores. The saved CSV holds no bounds, so the notebook recalculates both bounds and the floor and shows them in every figure and table.
 
-The notebook does not use `diagnose_reconstruction=True`, which runs four more inference passes to test level-shift, trend-change, transient-spike and variance-burst repairs.
+The notebook compares two rows from the same run.
+The detected row is the first flagged row inside the labeled anomaly.
+The false row is the highest-scoring row of the last alert that ends before the anomaly starts or, if there is none, of the first alert that starts after it ends.
+For each one it shows the observed and reconstructed signals, the score, both bounds, the floor, the margin by which the row left its bound, and the top channels.
+Section 7 measures three things that shape the answer on your run:
+
+- **Reconstruction.** If the model reconstructs the channels close to zero, a channel's share mostly reflects its own scaled value (section 7.1).
+- **Labeled events.** One labeled anomaly makes the notebook a case study, not a measure of detection skill (section 7.2).
+- **Batch scoring.** The SDK scores the test rows as one batch, so the scaling, the padded final window, the threshold and therefore the shares all depend on the whole batch (section 7.3).
+
+A share splits one row's reconstruction error; it does not say which earlier rows or interactions made the reconstruction what it is.
+The notebook does not run `diagnose_reconstruction=True`.
+It needs `explain=True` and input features that map directly to model dimensions, and it runs four more inference passes to test level-shift, trend-change, transient-spike and variance-burst repairs (section 8).
 
 ### Historical attribution (optional)
 
@@ -104,7 +126,7 @@ You request it with `historical_attribution=HistoricalAttributionRequest(resolve
 The resolver supplies the verified normal history: either an `AlignedNormalReference`, aligned to the input's features, rows and units, or a `NearestNormalWindowRetriever`, which retrieves donor windows from a declared normal-history bank.
 It runs the model again, so it cannot run from saved files.
 It returns five metrics in `results.attrs["historical_attribution"]`, and with `report_path` set it adds its own pages to the PDF report.
-None of the notebooks demonstrates it.
+None of the notebooks runs it; `mtsbench_anomaly_detection.ipynb` section 8 lists its prerequisites, including that an explicit `event_position` must be flagged in the same run.
 See [Part 2: Historical attribution](../Kumo-Anomaly/README.md#part-2-historical-attribution) in the Kumo-Anomaly README.
 
 ## What the notebooks demonstrate
@@ -116,10 +138,10 @@ See [Part 2: Historical attribution](../Kumo-Anomaly/README.md#part-2-historical
 | Channel-by-horizon attribution, latent view | Yes | `m5_feature_attribution.ipynb` section 5 |
 | Integrated gradients | Shown, but not read as a forecast explanation | `m5_feature_attribution.ipynb` section 5 |
 | An explanation of a Kumo DARR forecast | No: the SDK has none, so the notebook recovers the retrieved average by arithmetic | `m5_forecasting.ipynb` section 4 |
-| Anomaly contributions (`TopContributors`, `ContributionShares`) | Yes, and recomputed on a CPU | `mtsbench_anomaly_detection.ipynb` sections 2 and 4 |
-| SCS adaptive threshold | Yes, and recomputed on a CPU | `mtsbench_anomaly_detection.ipynb` section 2 |
-| Reconstruction diagnosis (`diagnose_reconstruction=True`) | No | - |
-| Historical attribution | No | - |
+| Anomaly contributions (all four `explain=True` columns) | Yes, and recomputed on a CPU | `mtsbench_anomaly_detection.ipynb` sections 3, 5 and 6 |
+| SCS adaptive threshold, both bounds and the floor | Yes, and recalculated on a CPU | `mtsbench_anomaly_detection.ipynb` sections 3, 4 and 6 |
+| Reconstruction diagnosis (`diagnose_reconstruction=True`) | Described, not run | `mtsbench_anomaly_detection.ipynb` section 8 |
+| Historical attribution | Described, not run | `mtsbench_anomaly_detection.ipynb` section 8 |
 | Kumo-Anomaly PDF report (`report_path`) | No | - |
 
 ## How to check a notebook against the SDK
@@ -128,13 +150,18 @@ Every notebook first checks that its input files are present and consistent, and
 After that, the notebooks check the explanations in two ways.
 
 - **Anomaly contributions and threshold: recomputed.**
-  `mtsbench_anomaly_detection.ipynb` section 2 runs three files of the Kumo-Anomaly SDK in this checkout, `sdk/thresholds.py`, `utils/adaptive_threshold.py` and `sdk/explainability.py`, on the saved input and reconstruction, on a CPU and without the model.
-  `SCSThresholdStrategy` must reproduce every saved flag, and `explain_reconstruction_anomalies` must reproduce every saved `TopContributors` and `ContributionShares` entry.
+  `mtsbench_anomaly_detection.ipynb` section 3 runs three files of the Kumo-Anomaly SDK in this checkout, `sdk/thresholds.py`, `utils/adaptive_threshold.py` and `sdk/explainability.py`, on the saved input and reconstruction, on a CPU and without the model.
+  It recalculates both SCS bounds and the floor, and the rule `((score > upper) | (score < lower)) & (score > floor)` must reproduce every saved flag.
+  One call of `explain_reconstruction_anomalies`, with the saved flags as its mask, must reproduce every saved contributor list exactly and every saved share within 1.000001e-6, one step of the SDK's 6-decimal rounding plus floating-point error.
+  Saved coverage and method, when present, must match too, and unflagged rows must have empty explanations.
   It also checks that the saved input and reconstruction give the saved MAE.
+  These checks and the row selection live in `Kumo-Anomaly/examples/mtsbench_run.py`, with synthetic tests in `Kumo-Anomaly/examples/tests/test_mtsbench_run.py`.
 - **Forecast explanations: matched to the forecast.**
   Recomputing them needs the model, so the M5 notebooks check instead that the saved explanation describes the forecast they show.
-  `m5_feature_attribution.ipynb` section 2 checks that both explanation bundles return the Kumo direct forecast for the same dates.
-  `m5_forecasting.ipynb` section 5 ties each explanation row to a calendar date.
+  For both explanation bundles, `m5_feature_attribution.ipynb` section 2 checks four things: `forecast.csv` and the forecast inside `explanation.json` match the Kumo direct holdout forecast, date by date, to within 0.001 units; the target, the input order and the view each bundle was made with (`feature_axis.method`) are right; the arrays have the right shapes and are finite; and the saved CSV tables repeat the JSON arrays.
+  `m5_forecasting.ipynb` section 5 applies the same checks to the lag scores and ties each explanation row to a calendar date.
+  Before any score, `m5_forecasting.ipynb` section 3 checks that all four saved methods, including the sales-only forecast, have exactly one finite forecast for every day of every split, and recomputes the method choice.
+  These checks show that the numbers agree; they cannot prove that the same model call made them.
 
 To read the code behind each explanation, start from these functions:
 
@@ -145,7 +172,8 @@ To read the code behind each explanation, start from these functions:
 | Channel by horizon, output-aware view | `channel_output_aware=True` | `compute_target_channel_input_jacobian_importance` in [`Kumo-Forecast/interpretability.py`](../Kumo-Forecast/interpretability.py) |
 | DARR blend | `context_df` and `alpha` | `knn_forecast` and the `alpha` blend in [`Kumo-Forecast/sdk/forecasting.py`](../Kumo-Forecast/sdk/forecasting.py) |
 | Anomaly contributions | `ADDiffusionConfig(explain=True)` | `explain_reconstruction_anomalies` in [`Kumo-Anomaly/sdk/explainability.py`](../Kumo-Anomaly/sdk/explainability.py) |
-| SCS threshold | The default threshold | `SCSThresholdStrategy` in [`Kumo-Anomaly/sdk/thresholds.py`](../Kumo-Anomaly/sdk/thresholds.py) |
+| SCS threshold | The default threshold | `SCSThresholdStrategy` in [`Kumo-Anomaly/sdk/thresholds.py`](../Kumo-Anomaly/sdk/thresholds.py), and `SCSThreshold.detect_anomalies` in [`Kumo-Anomaly/utils/adaptive_threshold.py`](../Kumo-Anomaly/utils/adaptive_threshold.py) |
+| Run checks and row selection for the anomaly notebook | - | [`Kumo-Anomaly/examples/mtsbench_run.py`](../Kumo-Anomaly/examples/mtsbench_run.py) |
 | Historical attribution | `historical_attribution=...` | `HistoricalAttributionRequest`, `AlignedNormalReference` and `NearestNormalWindowRetriever` in [`Kumo-Anomaly/sdk/historical_attribution.py`](../Kumo-Anomaly/sdk/historical_attribution.py) |
 
 The SDK READMEs describe each option.

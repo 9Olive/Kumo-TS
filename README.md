@@ -182,9 +182,10 @@ Kumo-TS/
 │   │   ├── finetune_example.py  # CSV fine-tuning example
 │   │   ├── m5_forecasting.ipynb           # Forecast accuracy and the earlier dates that mattered, from a saved run
 │   │   ├── m5_feature_attribution.ipynb   # Which inputs mattered for the same forecast
+│   │   ├── m5_run.py                      # Loads and checks the saved run for both M5 notebooks
 │   │   ├── requirements-forecast-cpu.in   # CPU kernel pins for both M5 notebooks
 │   │   ├── requirements-forecast-cpu.txt  # Hash-pinned lock generated from the .in file
-│   │   └── tests/               # Fine-tuning example tests
+│   │   └── tests/               # Example and notebook helper tests
 │   └── sdk/
 │       ├── forecasting.py       # Core perform_forecasting() implementation
 │       ├── quick_example.py     # End-to-end usage example
@@ -212,6 +213,7 @@ Kumo-TS/
 │       ├── quick_example.py     # Complete example (synthetic + custom data)
 │       ├── finetune_example.py  # CSV fine-tuning example
 │       ├── mtsbench_anomaly_detection.ipynb  # Explains an alert from a saved run
+│       ├── mtsbench_run.py                   # Loads and checks the saved run for that notebook
 │       ├── requirements-anomaly-cpu.in       # CPU kernel pins for that notebook
 │       ├── requirements-anomaly-cpu.txt      # Hash-pinned lock generated from the .in file
 │       ├── datasets/            # Sample datasets and documentation
