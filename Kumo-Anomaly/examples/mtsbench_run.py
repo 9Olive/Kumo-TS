@@ -149,7 +149,9 @@ def load_run(run_dir):
             "Some files differ from the SHA-256 that manifest.json records:\n" + file_check.to_string(index=False)
         )
 
-    sdk_output, model_input, reconstruction = (pd.read_csv(run_dir / name) for name in REQUIRED_FILES)
+    sdk_output, model_input, reconstruction = (
+        pd.read_csv(run_dir / name, float_precision="round_trip") for name in REQUIRED_FILES
+    )
     for name, frame in zip(REQUIRED_FILES[1:], (model_input, reconstruction), strict=True):
         if list(frame.columns[:1]) != ["timestamp"]:
             raise MTSBenchRunError(f"{name} must start with a timestamp column.")
@@ -407,21 +409,16 @@ def _share_value(value, name, timestamp):
     return float(value)
 
 
-def check_saved_explanations(saved, fresh, flags, timestamps, atol=SHARE_ATOL):
+def check_saved_explanations(saved, fresh, flags, timestamps, *, channel_shares, atol=SHARE_ATOL):
     """Compare the saved explanation columns with a fresh offline SDK call on the same rows.
 
     ``fresh`` is the result of ``explain_reconstruction_anomalies`` with the saved flags as its mask.
     The saved ``TopContributors`` and ``ContributionShares`` are required; ``ExplanationCoverage``
     and ``ExplanationMethod`` are checked when the run saved them (older runs did not).
 
-    * Names and their order must match exactly; each share must be a finite number (not a
-      boolean) within ``atol`` of the fresh share, with no relative tolerance, which allows the
-      SDK's 6-decimal rounding.
-    * Saved coverage must be finite on every row, match the fresh coverage within ``atol`` and
-      equal the sum of the listed shares within their rounding.
-    * Unflagged rows must hold empty lists, no method and zero coverage, both saved and fresh.
-
-    Returns the largest share difference.
+    Each saved named share is compared with the full unrounded channel_shares frame.
+    Ordering and boundary membership can differ only within absolute share tolerance.
+    Unflagged explanations remain empty. Returns largest_share_gap and equivalent_tied_rows.
     """
     flags = np.asarray(flags, dtype=bool)
     if len(saved) != len(fresh) or len(saved) != len(flags):
@@ -429,6 +426,9 @@ def check_saved_explanations(saved, fresh, flags, timestamps, atol=SHARE_ATOL):
     has_coverage = "ExplanationCoverage" in saved.columns
     has_method = "ExplanationMethod" in saved.columns
     largest = 0.0
+    tied_rows = []
+    if len(channel_shares) != len(saved) or not np.isfinite(channel_shares.to_numpy()).all():
+        raise MTSBenchRunError("channel_shares must contain every row and finite channel shares.")
     for position, flagged in enumerate(flags):
         timestamp = timestamps[position]
         names = _json_list(saved.at[position, "TopContributors"], "TopContributors", timestamp)
@@ -462,8 +462,21 @@ def check_saved_explanations(saved, fresh, flags, timestamps, atol=SHARE_ATOL):
                     f"{names}, {shares}, method {method!r}, coverage {coverage}."
                 )
             continue
+        full = channel_shares.iloc[position]
+        if (
+            len(names) != len(fresh_names)
+            or len(set(names)) != len(names)
+            or any(name not in full.index for name in names)
+        ):
+            raise MTSBenchRunError(f"Row {timestamp}: duplicate, unknown or wrong number of contributors.")
+        boundary = full.nlargest(len(names)).iloc[-1] if names else 0.0
+        for i, name in enumerate(names):
+            if full[name] < boundary - atol or any(full[later] > full[name] + atol for later in names[i + 1 :]):
+                raise MTSBenchRunError(
+                    f"Row {timestamp}, {name}: material ranking disagreement; use precision-preserving re-export."
+                )
         if names != fresh_names:
-            raise MTSBenchRunError(f"Row {timestamp}: saved contributors {names} differ from the SDK's {fresh_names}.")
+            tied_rows.append(timestamp)
         if len(shares) != len(names):
             raise MTSBenchRunError(f"Row {timestamp}: {len(names)} contributors but {len(shares)} shares.")
         shares = [_share_value(value, name, timestamp) for name, value in zip(names, shares, strict=True)]
@@ -471,16 +484,16 @@ def check_saved_explanations(saved, fresh, flags, timestamps, atol=SHARE_ATOL):
             raise MTSBenchRunError(
                 f"Row {timestamp}: ExplanationMethod is {method!r}, expected {EXPLANATION_METHOD!r}."
             )
-        for name, value, expected in zip(names, shares, fresh_shares, strict=True):
+        for name, value, expected in zip(names, shares, [full[name] for name in names], strict=True):
             difference = abs(value - expected)
             if difference > atol:
                 raise MTSBenchRunError(
                     f"Row {timestamp}, {name}: saved share {value} differs from the SDK's {expected} by "
-                    f"{difference:.2e}, more than {atol:.6g}."
+                    f"{difference:.2e}, more than {atol:.6g}; use precision-preserving re-export."
                 )
             largest = max(largest, difference)
         if coverage is not None:
-            if abs(coverage - fresh_coverage) > atol:
+            if abs(coverage - full[names].sum()) > len(names) * atol:
                 raise MTSBenchRunError(
                     f"Row {timestamp}: saved coverage {coverage} differs from the SDK's {fresh_coverage} by "
                     f"{abs(coverage - fresh_coverage):.2e}."
@@ -490,7 +503,7 @@ def check_saved_explanations(saved, fresh, flags, timestamps, atol=SHARE_ATOL):
                     f"Row {timestamp}: coverage {coverage} is not the sum of its {len(shares)} listed shares "
                     f"({sum(shares)})."
                 )
-    return largest
+    return {"largest_share_gap": largest, "equivalent_tied_rows": tied_rows}
 
 
 def check_mae(scaled_input, reconstruction, scores, rtol=1e-5, atol=1e-9):

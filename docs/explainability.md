@@ -90,7 +90,8 @@ Kumo DARR blends two forecasts: `DARR = alpha * direct + (1 - alpha) * retrieved
 The retrieved part is a weighted average of what followed the past windows most similar to the current one, drawn from the memory you pass as `context_df`.
 The SDK returns only the blended forecast, with no list of the windows it retrieved and no weights.
 Its explanation does not cover DARR either: with `interpretability=True` the SDK explains Kumo direct even when it is given DARR's memory, as `m5_feature_attribution.ipynb` section 2 shows.
-Both M5 notebooks check that this run's `forecast.csv`, and its `explanation.json` when present, match the Kumo direct forecast to within 0.001 units.
+Both M5 notebooks check the forecast embedded in `explanation.json` against the displayed Kumo direct forecast to within 0.001 sales units.
+Only a legacy `with_darr_context` bundle without JSON uses `forecast.csv`.
 So `m5_forecasting.ipynb` section 4 explains DARR by arithmetic instead: it recovers the retrieved average from the two saved forecasts and compares it with the windows in the memory.
 With the SDK default `alpha=0.01`, the DARR forecast is 99% retrieval.
 
@@ -152,13 +153,18 @@ After that, the notebooks check the explanations in two ways.
 - **Anomaly contributions and threshold: recomputed.**
   `mtsbench_anomaly_detection.ipynb` section 3 runs three files of the Kumo-Anomaly SDK in this checkout, `sdk/thresholds.py`, `utils/adaptive_threshold.py` and `sdk/explainability.py`, on the saved input and reconstruction, on a CPU and without the model.
   It recalculates both SCS bounds and the floor, and the rule `((score > upper) | (score < lower)) & (score > floor)` must reproduce every saved flag.
-  One call of `explain_reconstruction_anomalies`, with the saved flags as its mask, must reproduce every saved contributor list exactly and every saved share within 1.000001e-6, one step of the SDK's 6-decimal rounding plus floating-point error.
+  One call of `explain_reconstruction_anomalies`, with the saved flags as its mask, validates each named share against the full unrounded per-channel error breakdown within 1.000001e-6, with absolute tolerance only.
+  Order inversions and top-k membership alternatives pass only for precision-equivalent ties at the ranking boundary.
+  Coverage is checked against the saved list's channels with a budget of k times that tolerance.
+  The displayed ordering remains the current SDK result; accepted ambiguity is disclosed.
+  One share increment is not a general bound on CSV serialization error near zero total error.
   Saved coverage and method, when present, must match too, and unflagged rows must have empty explanations.
   It also checks that the saved input and reconstruction give the saved MAE.
   These checks and the row selection live in `Kumo-Anomaly/examples/mtsbench_run.py`, with synthetic tests in `Kumo-Anomaly/examples/tests/test_mtsbench_run.py`.
 - **Forecast explanations: matched to the forecast.**
   Recomputing them needs the model, so the M5 notebooks check instead that the saved explanation describes the forecast they show.
-  For both explanation bundles, `m5_feature_attribution.ipynb` section 2 checks four things: `forecast.csv` and the forecast inside `explanation.json` match the Kumo direct holdout forecast, date by date, to within 0.001 units; the target, the input order and the view each bundle was made with (`feature_axis.method`) are right; the arrays have the right shapes and are finite; and the saved CSV tables repeat the JSON arrays.
+  For both explanation bundles, `m5_feature_attribution.ipynb` section 2 checks four things: the forecast inside `explanation.json` matches the Kumo direct holdout forecast, date by date, to within 0.001 units; the target, the input order and the view each bundle was made with (`feature_axis.method`) are right; the arrays have the right shapes and are finite; and consumed JSON summaries agree with their arrays.
+  Redundant CSV exports do not control any explanation plot.
   `m5_forecasting.ipynb` section 5 applies the same checks to the lag scores and ties each explanation row to a calendar date.
   Before any score, `m5_forecasting.ipynb` section 3 checks that all four saved methods, including the sales-only forecast, have exactly one finite forecast for every day of every split, and recomputes the method choice.
   These checks show that the numbers agree; they cannot prove that the same model call made them.
@@ -191,3 +197,29 @@ Check the terms before you download or use the data, and share runs and executed
   The mTSBench dataset card lists CC BY-NC 4.0, which allows non-commercial use only, and BSD 3-Clause for the original MSL data.
 
 Each notebook ends with its own limitations and provenance.
+
+
+## Artifact authority and export precision
+
+M5 explanation JSON owns the forecast, channel/lag arrays, semantic flow and Integrated Gradients.
+The IG heatmap uses its signed `[channels, input days]` array and the validated chronological model-input dates.
+Its signs describe contributions to the saved embedding reduction (for example `l2`), not changes in sales.
+The saved baseline and completeness diagnostic are shown without an invented pass threshold.
+History must contain unique continuous daily dates and finite expected channels.
+Direct inputs must preserve supplied order and end at the cutoff; DARR context is sorted as in the SDK, checked against history, and must contain no future rows, including unused tails.
+Memory diagnostics use positional slices of that context with length `L + max(model_horizon, H)` and the resolved SDK stride.
+Lag calendar labels follow input positions and `t_index=L-1`; numerical reconstruction is only a diagnostic and need not identify a unique alignment.
+UTC timestamps are parsed before selecting earliest holdout calls or newest runs; naive legacy timestamps mean UTC.
+The declared method choice must strictly precede direct, DARR and sales-only holdout inference.
+
+For new anomaly exports, convert numeric arrays to float64 before writing CSV with `float_format="%.17g"`, and read numeric files with `float_precision="round_trip"`.
+This preserves the original float32 values rather than their shortened display strings.
+Legacy decimal exports can lose meaningful relative precision when total reconstruction error is very small.
+A material named-share discrepancy remains an error with a precision-preserving re-export recommendation; it is not excused by a close MAE alone.
+File hashes establish integrity, numerical checks establish agreement, and neither proves common invocation or provenance.
+
+Zero-sales reporting windows retain MAE and show WAPE and bias as undefined (`NaN`).
+Selection uses pooled development rows, never an average of window WAPEs or an epsilon denominator.
+If all development sales are zero, the declared WAPE selection rule fails explicitly.
+For `alpha=1`, the retrieved component is unidentifiable from the blend.
+A single forecast day retains its attribution table and omits the two-day comparison.

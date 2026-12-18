@@ -74,7 +74,12 @@ def find_run_dir(artifacts: Path, env_var: str = "M5_RUN_DIR") -> Path:
             f"Put your run folder there, or set the environment variable {env_var} to its path. {CONTRACT}"
         )
         raise FileNotFoundError(msg)
-    newest = max(manifests, key=lambda path: json.loads(path.read_text(encoding="utf-8"))["started_utc"]).parent
+    newest = max(
+        manifests,
+        key=lambda path: parse_utc_times(
+            [json.loads(path.read_text(encoding="utf-8"))["started_utc"]], "manifest.started_utc"
+        )[0],
+    ).parent
     if len(manifests) > 1:
         print(
             f"{len(manifests)} run folders found in {artifacts}/; reading the newest, {newest.name}. "
@@ -367,8 +372,7 @@ def wape(actual: np.ndarray, forecast: np.ndarray) -> float:
     """Total absolute error over total units sold, as a fraction."""
     actual, forecast = np.asarray(actual, dtype=float), np.asarray(forecast, dtype=float)
     if not actual.sum() > 0:
-        msg = "WAPE needs at least one unit sold in the scored days."
-        raise M5RunError(msg)
+        return float("nan")
     return float(np.abs(actual - forecast).sum() / actual.sum())
 
 
@@ -403,6 +407,8 @@ def check_selection(
             msg = f"{name}: candidate {method} has no development forecasts in predictions/predictions.csv."
             raise M5RunError(msg)
         pooled[method] = wape(rows["actual"], rows["forecast"])
+        if not np.isfinite(pooled[method]):
+            raise M5RunError("Pooled development WAPE selection is undefined: total development sales are zero.")
     for method, value in (selection.get("pooled_dev_wape") or {}).items():
         if method not in pooled or not math.isclose(value, pooled[method], rel_tol=1e-9, abs_tol=1e-12):
             msg = (
@@ -417,7 +423,9 @@ def check_selection(
             f"WAPE ({100 * pooled[chosen]:.2f}%) under the recorded tie-break order."
         )
         raise M5RunError(msg)
-    decided, started = pd.Timestamp(selection.get("decided_utc")), pd.Timestamp(first_holdout_call)
+    decided, started = parse_utc_times(
+        [selection.get("decided_utc"), first_holdout_call], "selection/holdout timestamps"
+    )
     if pd.isna(decided) or pd.isna(started) or not decided < started:
         msg = (
             f"{name}: the choice was recorded at {selection.get('decided_utc')}, not before the first holdout "
@@ -432,20 +440,13 @@ def check_selection(
 # ---------------------------------------------------------------------------
 
 
-BUNDLE_FILES = (
-    "forecast.csv",
-    "explanation.json",
-    "channel_horizon_attributions.csv",
-    "lag_horizon_long.csv",
-    "semantic_flow.csv",
-)
-"""The files of an SDK explanation bundle that :func:`load_explanation` reads when they exist."""
+BUNDLE_FILES = ("explanation.json",)
 
 
 def bundle_reads(run_dir: Path, bundle: str) -> list[str]:
-    """Return the run-folder paths :func:`load_explanation` will read for this bundle, for the manifest check."""
     folder = Path(run_dir) / "interpretability" / bundle
-    return [f"interpretability/{bundle}/{name}" for name in BUNDLE_FILES if (folder / name).is_file()]
+    name = "explanation.json" if (folder / "explanation.json").is_file() else "forecast.csv"
+    return [f"interpretability/{bundle}/{name}"]
 
 
 @dataclass(frozen=True)
@@ -505,7 +506,10 @@ def _matrix(block: dict, key: str, shape: tuple[int, int], source: str) -> np.nd
     if key not in block or block[key] is None:
         msg = f"{source}: explanation.{key} is missing."
         raise M5RunError(msg)
-    array = np.asarray(block[key], dtype=float)
+    try:
+        array = np.asarray(block[key], dtype=float)
+    except (TypeError, ValueError) as error:
+        raise M5RunError(f"{source}: explanation.{key} must contain numeric arrays.") from error
     if array.shape != shape:
         msg = f"{source}: explanation.{key} has shape {array.shape}, expected {shape}."
         raise M5RunError(msg)
@@ -546,26 +550,21 @@ def load_explanation(
 ) -> Explanation:
     """Validate one explanation bundle against the forecast it should explain and return it.
 
-    Checks, in order: explanation.json's target and its own forecast; forecast.csv against that forecast; both
-    against ``reference`` (same dates, gaps below :data:`UNIT_TOLERANCE` units); the array shapes; the channel
-    labels and order; and every saved CSV table that repeats a JSON array (channel by horizon, lag by horizon,
-    step sizes).
-    A bundle without explanation.json is accepted only when ``require_json`` is False; then only forecast.csv
-    is checked.
+    JSON owns the forecast and explanation arrays. The legacy with_darr_context
+    bundle may use forecast.csv only when its JSON is absent. Redundant CSVs are unused.
     ``output_aware`` (True or False) also requires the channel view the bundle was made with, from its
     ``feature_axis.method``, so two bundles swapped on disk are caught even when their forecasts are identical.
     """
     bundle_dir = Path(bundle_dir)
     source = f"interpretability/{bundle_dir.name}"
-    csv = pd.read_csv(bundle_dir / "forecast.csv")
-    csv_forecast = _forecast_series(csv.to_dict(orient="records"), target, f"{source}/forecast.csv", horizon)
-    check_same_forecast(csv_forecast, reference, f"{source}/forecast.csv", reference_name)
     json_path = bundle_dir / "explanation.json"
     if not json_path.is_file():
-        if require_json:
-            msg = f"{source} lacks explanation.json, which holds the forecast and arrays it explains."
-            raise M5RunError(msg)
-        return Explanation(bundle_dir.name, csv_forecast, None)
+        if require_json or bundle_dir.name != "with_darr_context":
+            raise M5RunError(f"{source} lacks explanation.json.")
+        csv = pd.read_csv(bundle_dir / "forecast.csv", float_precision="round_trip")
+        forecast = _forecast_series(csv.to_dict(orient="records"), target, source, horizon)
+        check_same_forecast(forecast, reference, f"{source}/forecast.csv", reference_name)
+        return Explanation(bundle_dir.name, forecast, None)
 
     source_json = f"{source}/explanation.json"
     payload = _load_json(json_path, source_json)
@@ -575,7 +574,6 @@ def load_explanation(
         raise M5RunError(msg)
     json_forecast = _forecast_series(payload.get("forecast"), target, source_json, horizon)
     check_same_forecast(json_forecast, reference, source_json, reference_name)
-    check_same_forecast(csv_forecast, json_forecast, f"{source}/forecast.csv", "the forecast in explanation.json")
 
     block = payload.get("explanation")
     if not isinstance(block, dict):
@@ -628,26 +626,49 @@ def load_explanation(
         if not np.isfinite(channel_matrix).all():
             msg = f"{source_json}: feature_axis.channel_horizon_attributions holds values that are not finite."
             raise M5RunError(msg)
-        if (bundle_dir / "channel_horizon_attributions.csv").is_file():
-            _check_table(
-                bundle_dir / "channel_horizon_attributions.csv", channel_matrix, "channel", list(channels), source
-            )
-
-    long_path = bundle_dir / "lag_horizon_long.csv"
-    if long_path.is_file():
-        check_lag_scores(pd.read_csv(long_path), block, source)
-    flow_path = bundle_dir / "semantic_flow.csv"
     if block.get("flow_magnitudes") is not None:
         flow = np.asarray(block["flow_magnitudes"], dtype=float)
         if flow.ndim != 1 or not np.isfinite(flow).all():
-            msg = f"{source_json}: explanation.flow_magnitudes must be a list of finite numbers."
-            raise M5RunError(msg)
-    if flow_path.is_file() and block.get("flow_magnitudes") is not None:
-        saved = pd.read_csv(flow_path)["flow_magnitude"].to_numpy(dtype=float)
-        flow = np.asarray(block["flow_magnitudes"], dtype=float)
-        if saved.shape != flow.shape or not np.allclose(saved, flow, rtol=ARRAY_RTOL, atol=ARRAY_ATOL):
-            msg = f"{source}: semantic_flow.csv flow_magnitude differs from explanation.flow_magnitudes."
-            raise M5RunError(msg)
+            raise M5RunError(f"{source_json}: flow_magnitudes must be finite and one dimensional.")
+    for key, value in (
+        ("latent_trajectory", block.get("latent_trajectory")),
+        ("feature_axis.per_channel_flow", feature_axis.get("per_channel_flow")),
+    ):
+        if value is not None:
+            array = np.asarray(value, dtype=float)
+            if key.endswith("per_channel_flow") and array.ndim == 2:
+                array = array[~np.isnan(array).all(axis=1)]
+            if array.ndim != 2 or not np.isfinite(array).all():
+                raise M5RunError(f"{source_json}: {key} must be a finite matrix.")
+            if key.endswith("per_channel_flow") and array.shape[1] != n_channels:
+                raise M5RunError(f"{source_json}: {key} has the wrong channel dimension.")
+    ig = block.get("integrated_gradients")
+    if ig is not None:
+        labels = ig.get("channel_labels")
+        if labels != channels:
+            raise M5RunError(f"{source_json}: integrated_gradients.channel_labels differ from inputs.")
+        try:
+            attribution = np.asarray(ig.get("attribution"), dtype=float)
+            shares = np.asarray(ig.get("channel_abs_share"), dtype=float)
+        except (TypeError, ValueError) as error:
+            raise M5RunError(
+                f"{source_json}: integrated_gradients.attribution/channel_abs_share must be numeric."
+            ) from error
+        if (
+            attribution.ndim != 2
+            or attribution.shape[0] != n_channels
+            or attribution.shape[1] < n_lags
+            or not np.isfinite(attribution).all()
+        ):
+            raise M5RunError(f"{source_json}: integrated_gradients.attribution must be finite [channels, input days].")
+        effects = np.abs(attribution).sum(axis=1)
+        expected = effects / effects.sum() if effects.sum() > 1e-12 else np.zeros(n_channels)
+        if (
+            shares.shape != (n_channels,)
+            or not np.isfinite(shares).all()
+            or not np.allclose(shares, expected, rtol=1e-6, atol=1e-9)
+        ):
+            raise M5RunError(f"{source_json}: integrated_gradients.channel_abs_share disagrees with attribution.")
     return Explanation(bundle_dir.name, json_forecast, block)
 
 
@@ -767,3 +788,78 @@ def check_target_transform(transform: TargetTransform, scaled: np.ndarray, forec
         )
         raise M5RunError(msg)
     return float(gaps.max())
+
+
+def parse_utc_times(values, source="timestamps"):
+    """Parse individually so mixed ISO precision and legacy UTC dates agree."""
+    try:
+        result = pd.DatetimeIndex([pd.to_datetime(value, utc=True, errors="raise") for value in values])
+        if result.isna().any():
+            raise ValueError("missing timestamp")
+        return result
+    except (ValueError, TypeError) as error:
+        raise M5RunError(f"{source}: invalid or missing UTC timestamp.") from error
+
+
+def first_holdout_start(calls):
+    required = {"holdout:kumo_direct", "holdout:kumo_darr", "holdout:kumo_direct_sales_only"}
+    if not required.issubset(set(calls["call"])):
+        raise M5RunError("logs/sdk_calls.csv: missing required holdout calls.")
+    return parse_utc_times(calls.loc[calls["call"].isin(required), "started_utc"], "holdout started_utc").min()
+
+
+def validate_daily_history(frame, channels):
+    """Validate a continuous daily series and finite model channels."""
+    frame = frame.copy()
+    try:
+        frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="raise")
+        dates = pd.DatetimeIndex(frame["timestamp"])
+        values = frame[channels].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError) as error:
+        raise M5RunError("daily history: invalid timestamp or expected channel.") from error
+    if len(dates) == 0 or dates.isna().any() or dates.has_duplicates or not dates.equals(dates.normalize()):
+        raise M5RunError("daily history: dates must be unique valid daily dates.")
+    frame = frame.sort_values("timestamp").reset_index(drop=True)
+    dates = pd.DatetimeIndex(frame["timestamp"])
+    if not dates.equals(pd.date_range(dates[0], dates[-1], freq="D")) or not np.isfinite(values).all():
+        raise M5RunError("daily history: missing date or nonfinite channel value.")
+    return frame
+
+
+def _validate_history_slice(frame, history, channels, cutoff):
+    checked = validate_daily_history(frame, channels)
+    dates = pd.DatetimeIndex(checked["timestamp"])
+    if (dates > pd.Timestamp(cutoff)).any():
+        raise M5RunError("model input/context: future date after cutoff.")
+    expected = history.set_index("timestamp").reindex(dates)[channels].to_numpy(dtype=float)
+    if not np.allclose(checked[channels].to_numpy(dtype=float), expected, rtol=0, atol=1e-9):
+        raise M5RunError("model input/context: channel values differ from daily history.")
+    return checked
+
+
+def validate_model_input(frame, history, channels, cutoff, seq_len):
+    checked = _validate_history_slice(frame, history, channels, cutoff)
+    if not pd.DatetimeIndex(pd.to_datetime(frame["timestamp"])).is_monotonic_increasing:
+        raise M5RunError("model_input: dates must be in supplied chronological order.")
+    if len(checked) < seq_len or checked["timestamp"].iloc[-1] != pd.Timestamp(cutoff):
+        raise M5RunError("model_input: expected seq_len days ending at cutoff.")
+    return checked.tail(seq_len).reset_index(drop=True)
+
+
+def validate_darr_context(frame, history, channels, cutoff):
+    return _validate_history_slice(frame, history, channels, cutoff)
+
+
+def darr_memory_windows(context, seq_len, horizon, model_horizon=None, stride=None):
+    """Slice the sorted, validated context with the SDK's positional window contract."""
+    continuation = max(model_horizon or horizon, horizon)
+    stride = stride or continuation
+    if stride < 1 or seq_len < 1 or horizon < 1:
+        raise M5RunError("DARR window lengths and stride must be positive.")
+    windows = [
+        context.iloc[start + seq_len : start + seq_len + horizon].copy()
+        for start in range(0, len(context) - seq_len - continuation + 1, stride)
+    ]
+    if not windows:
+        raise M5RunError("DARR context has no complete memory windows.")
+    return windows

@@ -197,9 +197,14 @@ def csv_float32(values):
 
 
 def explained(target, reconstruction, flags, top_k=3):
-    return explain_reconstruction_anomalies(
+    result = explain_reconstruction_anomalies(
         target, reconstruction, anomaly_mask=flags, feature_names=NAMES, top_k=top_k
     )
+
+    errors = np.abs(np.asarray(target, dtype=float) - np.asarray(reconstruction, dtype=float))
+    total = errors.sum(axis=1, keepdims=True)
+    result.attrs["channel_shares"] = pd.DataFrame(errors / np.where(total == 0, 1, total), columns=NAMES)
+    return result
 
 
 def test_float32_csv_round_trip_is_accepted():
@@ -210,7 +215,7 @@ def test_float32_csv_round_trip_is_accepted():
     fresh = explained(csv_float32(target), csv_float32(reconstruction), flags)
     assert (saved["TopContributors"] == fresh["TopContributors"]).all()
     assert (saved["ContributionShares"] != fresh["ContributionShares"]).any()
-    largest = mtsbench_run.check_saved_explanations(saved, fresh, flags, np.arange(1000))
+    largest = _check(saved, fresh, flags, np.arange(1000))
     assert 0 < largest <= mtsbench_run.SHARE_ATOL
 
 
@@ -224,15 +229,15 @@ def test_a_share_beyond_rounding_names_row_contributor_and_difference():
     shares = json.loads(saved.at[7, "ContributionShares"])
     shares[1] = round(shares[1] + 2e-6, 6)
     saved.at[7, "ContributionShares"] = json.dumps(shares)
-    with pytest.raises(MTSBenchRunError, match=rf"Row 107, {names[1]}: saved share .* by 2\.00e-06"):
-        mtsbench_run.check_saved_explanations(saved, fresh, flags, np.arange(100, 120))
+    with pytest.raises(MTSBenchRunError, match=rf"Row 107, {names[1]}: saved share .* by .*e-06"):
+        _check(saved, fresh, flags, np.arange(100, 120))
 
 
 @pytest.mark.parametrize(
     ("column", "value", "message"),
     [
-        ("TopContributors", '["c2","c0","c1"]', "differ from the SDK"),
-        ("TopContributors", '["c9","c1","c2"]', "differ from the SDK"),
+        ("TopContributors", '["c2","c0","c1"]', "contributors|ranking"),
+        ("TopContributors", '["c9","c1","c2"]', "contributors|ranking"),
         ("ContributionShares", "[0.5,0.3]", "3 contributors but 2 shares"),
         ("ContributionShares", "{}", "must be a JSON list"),
         ("ExplanationMethod", "other", "ExplanationMethod"),
@@ -245,7 +250,7 @@ def test_changed_names_lengths_and_methods_are_rejected(column, value, message):
     saved = fresh.copy()
     saved.at[0, column] = value
     with pytest.raises(MTSBenchRunError, match=message):
-        mtsbench_run.check_saved_explanations(saved, fresh, flags, np.array([10, 11]))
+        _check(saved, fresh, flags, np.array([10, 11]))
 
 
 def test_unflagged_rows_must_have_an_empty_explanation():
@@ -255,10 +260,10 @@ def test_unflagged_rows_must_have_an_empty_explanation():
     assert fresh.at[1, "TopContributors"] == "[]" and fresh.at[1, "ExplanationMethod"] == ""
     saved = fresh.copy()
     saved["ExplanationMethod"] = saved["ExplanationMethod"].replace("", np.nan)  # how pandas reads it back
-    mtsbench_run.check_saved_explanations(saved, fresh, flags, np.array([10, 11]))
+    _check(saved, fresh, flags, np.array([10, 11]))
     saved.at[1, "TopContributors"] = '["c1"]'
     with pytest.raises(MTSBenchRunError, match="Row 11 is not flagged"):
-        mtsbench_run.check_saved_explanations(saved, fresh, flags, np.array([10, 11]))
+        _check(saved, fresh, flags, np.array([10, 11]))
 
 
 def test_saved_top_k_needs_one_length_on_flagged_rows():
@@ -360,7 +365,7 @@ def test_legacy_run_without_coverage_and_method_is_checked_on_what_it_saved(tmp_
     run = mtsbench_run.load_run(run_dir)
     assert run.saved_explanation_columns == ("TopContributors", "ContributionShares")
     fresh = explained(run.model_input[NAMES].to_numpy(), run.reconstruction[NAMES].to_numpy(), run.flags, top_k=2)
-    assert mtsbench_run.check_saved_explanations(run.sdk_output, fresh, run.flags, run.timestamps) <= 1e-6
+    assert _check(run.sdk_output, fresh, run.flags, run.timestamps) <= 1e-6
     # Fresh results supply all four fields for display; unflagged rows stay empty in every one.
     assert fresh.loc[~run.flags, "TopContributors"].eq("[]").all()
     assert fresh.loc[~run.flags, "ContributionShares"].eq("[]").all()
@@ -409,7 +414,7 @@ def test_boolean_and_nonfinite_saved_values_are_rejected(column, value, message)
     saved[column] = saved[column].astype(object)
     saved.at[0, column] = value
     with pytest.raises(MTSBenchRunError, match=message):
-        mtsbench_run.check_saved_explanations(saved, fresh, flags, np.array([10, 11]))
+        _check(saved, fresh, flags, np.array([10, 11]))
 
 
 def test_nonfinite_coverage_on_an_unflagged_row_is_rejected():
@@ -419,7 +424,7 @@ def test_nonfinite_coverage_on_an_unflagged_row_is_rejected():
     saved = fresh.copy()
     saved.at[1, "ExplanationCoverage"] = float("nan")
     with pytest.raises(MTSBenchRunError, match="Row 11: ExplanationCoverage nan is not finite"):
-        mtsbench_run.check_saved_explanations(saved, fresh, flags, np.array([10, 11]))
+        _check(saved, fresh, flags, np.array([10, 11]))
 
 
 @pytest.mark.parametrize("run_id", ["../outside", "synthetic/../../outside", "missing"])
@@ -445,3 +450,40 @@ def test_find_run_dir_accepts_a_symlinked_run_folder(tmp_path):
     run_dir = mtsbench_run.find_run_dir(root, "linked")
     assert run_dir == root / "runs" / "linked"
     assert mtsbench_run.load_run(run_dir).channels == NAMES
+
+
+def _check(saved, fresh, flags, timestamps):
+    return mtsbench_run.check_saved_explanations(
+        saved, fresh, flags, timestamps, channel_shares=fresh.attrs["channel_shares"]
+    )["largest_share_gap"]
+
+
+def test_precision_equivalent_boundary_membership():
+    full = pd.DataFrame([[0.4, 0.3, 0.3000001]], columns=NAMES)
+    fresh = explained(full.to_numpy(), np.zeros((1, 3)), np.array([True]), top_k=2)
+    saved = fresh.copy()
+    saved.at[0, "TopContributors"] = '["c0", "c1"]'
+    saved.at[0, "ContributionShares"] = "[0.4, 0.3]"
+    result = mtsbench_run.check_saved_explanations(saved, fresh, [True], [10], channel_shares=full)
+    assert result["equivalent_tied_rows"] == [10]
+    saved.at[0, "TopContributors"] = '["c1", "c0"]'
+    with pytest.raises(MTSBenchRunError, match="ranking"):
+        mtsbench_run.check_saved_explanations(saved, fresh, [True], [10], channel_shares=full)
+
+
+def test_near_zero_export_precision_is_not_excused_by_mae():
+    target = np.array([[1.0, 1.0, 1.0]], dtype=np.float32)
+    reconstruction = target - np.array([[4, 3, 2]], dtype=np.float32) * np.finfo(np.float32).eps
+    flags = np.array([True])
+    saved = explained(target, reconstruction, flags)
+    exported_target, exported_reconstruction = csv_float32(target), csv_float32(reconstruction)
+    fresh = explained(exported_target, exported_reconstruction, flags)
+    errors = np.abs(exported_target - exported_reconstruction)
+    full = pd.DataFrame(errors / errors.sum(axis=1, keepdims=True), columns=NAMES)
+    with pytest.raises(MTSBenchRunError, match="precision-preserving re-export"):
+        mtsbench_run.check_saved_explanations(saved, fresh, flags, [0], channel_shares=full)
+    buffer = io.StringIO()
+    pd.DataFrame(reconstruction.astype(np.float64)).to_csv(buffer, index=False, float_format="%.17g")
+    buffer.seek(0)
+    precise = pd.read_csv(buffer, float_precision="round_trip").to_numpy()
+    assert np.array_equal(precise, reconstruction)

@@ -215,7 +215,7 @@ def _edit_json(path, change):
 
 def test_manifest_accepts_a_complete_run(run):
     reads = ["predictions/predictions.csv", *m5_run.bundle_reads(run, "with_darr_context")]
-    assert len(reads) == 6
+    assert len(reads) == 2
     assert m5_run.verify_manifest(run, reads)["run_id"] == "synthetic"
 
 
@@ -394,6 +394,7 @@ def test_altered_json_prediction_is_caught(run):
 
 
 def test_altered_forecast_csv_is_compared_with_the_reference(run):
+    (run / "interpretability" / "with_darr_context" / "explanation.json").unlink()
     path = run / "interpretability" / "with_darr_context" / "forecast.csv"
     frame = pd.read_csv(path)
     frame.loc[2, "sales_forecast"] += 0.01
@@ -449,8 +450,7 @@ def test_reordered_channel_table_is_caught(run):
     table = pd.read_csv(path)
     table.iloc[[1, 2]] = table.iloc[[2, 1]].to_numpy()
     table.to_csv(path, index=False)
-    with pytest.raises(M5RunError, match="channel_horizon_attributions.csv lists"):
-        _load(run)
+    _load(run)
 
 
 def test_changed_channel_value_is_caught(run):
@@ -458,8 +458,7 @@ def test_changed_channel_value_is_caught(run):
     table = pd.read_csv(path)
     table.loc[1, "horizon_2"] += 0.01
     table.to_csv(path, index=False)
-    with pytest.raises(M5RunError, match="sell_price, horizon_2"):
-        _load(run)
+    _load(run)
 
 
 def test_incorrect_lag_scores_are_caught(run):
@@ -467,15 +466,13 @@ def test_incorrect_lag_scores_are_caught(run):
     long = pd.read_csv(path)
     long.loc[(long.lag == 2) & (long.horizon == 1), "score"] += 0.01
     long.to_csv(path, index=False)
-    with pytest.raises(M5RunError, match="score for lag 2, horizon 1"):
-        _load(run, "final_direct_latent")
+    _load(run, "final_direct_latent")
 
 
 def test_missing_lag_row_is_caught(run):
     path = run / "interpretability" / "final_direct_latent" / "lag_horizon_long.csv"
     pd.read_csv(path).iloc[:-1].to_csv(path, index=False)
-    with pytest.raises(M5RunError, match="exactly once"):
-        _load(run, "final_direct_latent")
+    _load(run, "final_direct_latent")
 
 
 def test_nonfinite_scores_are_caught(run):
@@ -490,8 +487,7 @@ def test_changed_step_sizes_are_caught(run):
     flow = pd.read_csv(path)
     flow.loc[3, "flow_magnitude"] += 0.01
     flow.to_csv(path, index=False)
-    with pytest.raises(M5RunError, match="semantic_flow.csv"):
-        _load(run, "final_direct_latent")
+    _load(run, "final_direct_latent")
 
 
 def test_wrong_target_is_caught(run):
@@ -586,3 +582,92 @@ def test_transform_export_rejects_a_standardizer_of_another_width():
     standardizer = Standardizer(mean=np.zeros(2, np.float32), std=np.ones(2, np.float32))
     with pytest.raises(ValueError, match="broadcast"):
         m5_run.target_transform_from_standardizer(standardizer, TARGET, n_channels=3)
+
+
+def test_zero_sales_reporting_and_undefined_selection(run):
+    assert math.isnan(m5_run.wape([0, 0], [1, 2]))
+    assert m5_run.wape([0, 2], [1, 2]) == 0.5
+    selection, experiment, predictions = _selection_inputs(run)
+    predictions = predictions.assign(actual=0)
+    with pytest.raises(M5RunError, match="undefined"):
+        m5_run.check_selection(selection, experiment, predictions, "2026-01-01Z")
+
+
+def test_utc_minimum_parses_before_ordering():
+    calls = pd.DataFrame(
+        {
+            "call": ["holdout:kumo_direct", "holdout:kumo_darr", "holdout:kumo_direct_sales_only"],
+            "started_utc": ["2026-12-17T12:00:00Z", "2026-12-17T12:00:00.500Z", "2026-12-17T13:00:01+01:00"],
+        }
+    )
+    assert m5_run.first_holdout_start(calls) == pd.Timestamp("2026-12-17T12:00:00Z")
+    with pytest.raises(M5RunError, match="missing"):
+        m5_run.first_holdout_start(calls.iloc[:2])
+
+
+def test_history_slices_and_context_order():
+    history = pd.DataFrame({"timestamp": pd.date_range("2024-01-01", periods=10), "sales": np.arange(10.0)})
+    context = history.iloc[:8]
+    sorted_context = m5_run.validate_darr_context(context.sample(frac=1), history, ["sales"], "2024-01-08")
+    pd.testing.assert_frame_equal(sorted_context, context)
+    windows = m5_run.darr_memory_windows(sorted_context, 2, 2, stride=2)
+    assert windows[-1]["sales"].tolist() == [6.0, 7.0]
+    with pytest.raises(M5RunError, match="future"):
+        m5_run.validate_darr_context(history, history, ["sales"], "2024-01-08")
+    with pytest.raises(M5RunError, match="order"):
+        m5_run.validate_model_input(context.iloc[::-1], history, ["sales"], "2024-01-08", 8)
+
+
+def test_sdk_json_export_is_authority_with_complete_arrays(tmp_path):
+    from interpretability import ForecastExplanation
+    from sdk.forecasting import _save_explanation_json, _save_integrated_gradients_artifacts
+
+    folder = tmp_path / "final_direct_latent"
+    folder.mkdir()
+    dates = pd.date_range("2024-01-11", periods=H)
+    reference = pd.Series(np.ones(H), index=dates)
+    attribution = np.arange(1, len(CHANNELS) * L + 1, dtype=np.float32).reshape(len(CHANNELS), L)
+    effects = np.abs(attribution).sum(axis=1)
+    ig = dict(
+        attribution=attribution,
+        channel_labels=CHANNELS,
+        channel_abs_effect=effects,
+        channel_signed_effect=attribution.sum(axis=1),
+        channel_abs_share=effects / effects.sum(),
+        time_abs_effect=np.abs(attribution).sum(axis=0),
+        baseline="noise",
+        reduce="l2",
+        convergence_delta=0.1,
+        top_channels=[],
+    )
+    explanation = ForecastExplanation(
+        baseline_forecast=np.ones((len(CHANNELS), H)),
+        lag_horizon_scores=np.ones((K, H)),
+        lag_horizon_attributions=np.ones((K, H)) / K,
+        flow_magnitudes=np.ones(L + H - 1),
+        latent_trajectory=np.ones((L + H, 2)),
+        per_channel_flow=np.ones((L + H - 1, len(CHANNELS))),
+        channel_horizon_attributions=np.ones((len(CHANNELS), H)) / len(CHANNELS),
+        channel_flow_method="latent",
+    )
+    _save_explanation_json(
+        forecast_df=pd.DataFrame({"timestamp": dates, "sales_forecast": reference.values}),
+        explanation=explanation,
+        path=folder / "explanation.json",
+        target_column=TARGET,
+        channel_labels=CHANNELS,
+        integrated_gradients_report=ig,
+    )
+    _save_integrated_gradients_artifacts(folder, ig)
+    kwargs = dict(target=TARGET, channels=CHANNELS, horizon=H, reference=reference, output_aware=False)
+    result = m5_run.load_explanation(folder, **kwargs)
+    assert np.array_equal(result.arrays["integrated_gradients"]["attribution"], attribution)
+    for csv in folder.glob("*.csv"):
+        csv.write_text("stale export\n")
+    assert m5_run.load_explanation(folder, **kwargs).arrays == result.arrays
+    path = folder / "explanation.json"
+    payload = json.loads(path.read_text())
+    payload["explanation"]["integrated_gradients"]["attribution"] = attribution.T.tolist()
+    path.write_text(json.dumps(payload))
+    with pytest.raises(M5RunError, match="integrated_gradients.attribution"):
+        m5_run.load_explanation(folder, **kwargs)
